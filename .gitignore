@@ -1,0 +1,6 @@
+test/sim_build/
+test/*.fst
+test/*.vcd
+test/results.xml
+**/__pycache__/
+runs/

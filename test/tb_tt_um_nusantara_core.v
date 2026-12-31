@@ -1,0 +1,299 @@
+`timescale 1ns/1ps
+
+// Pin-level self-checking testbench for Lean Tiny Tapeout tt_um_nusantara_core
+// (RV32EM CPU + QSPI controller + 1-register MMIO GPIO + 3x 2-FF synced IRQs + WFI sleep).
+// Compatible with BOTH RTL simulation (Vivado xsim / iverilog) AND Post-Route GLS!
+module tb_tt_um_nusantara_core;
+
+    localparam CLK_HALF_PERIOD = 10;     // 20 ns = 50 MHz
+    localparam MAX_CYCLES_QSPI = 100000;
+    localparam MAX_CYCLES_SSPI = 250000;
+
+    localparam [3:0]  GPIO_IN_STIM   = 4'hA;   // 10 decimal on ui_in[7:4]
+    localparam [6:0]  GPIO_SCALED    = 7'h2D;  // (10 * 9) / 2 = 45
+    localparam [6:0]  GPIO_ARM_ADC   = 7'h01;
+    localparam [6:0]  GPIO_ARM_EXT   = 7'h02;
+    localparam [6:0]  GPIO_ARM_TMR   = 7'h03;
+    localparam [6:0]  GPIO_ACK_EXT   = 7'h52;
+    localparam [6:0]  GPIO_ACK_TMR   = 7'h53;
+    localparam [31:0] PASS_SIGNATURE = 32'hCAFE_BABE;
+
+    reg        clk;
+    reg        rst_n;
+    reg        ena;
+    reg        boot_qspi;
+    reg        irq_adc_in;
+    reg        irq_ext_in;
+    reg        irq_timer_in;
+    reg [3:0]  gpio_in;
+
+    wire [7:0] ui_in;
+    wire [7:0] uo_out;
+    wire [7:0] uio_in;
+    wire [7:0] uio_out;
+    wire [7:0] uio_oe;
+
+    assign ui_in = {gpio_in, irq_timer_in, irq_ext_in, irq_adc_in, boot_qspi};
+
+    wire [6:0] gpio_out_o = uo_out[6:0];
+    wire       sleep_o    = uo_out[7];
+    wire       unused_comp;
+
+    tt_um_nusantara_core dut (
+        .ui_in   (ui_in),
+        .uo_out  (uo_out),
+        .uio_in  (uio_in),
+        .uio_out (uio_out),
+        .uio_oe  (uio_oe),
+        .ena     (ena),
+        .clk     (clk),
+        .rst_n   (rst_n)
+    );
+
+`ifdef SDF_FILE
+    initial begin
+        $display("[TB] Annotating SDF: %s", `SDF_FILE);
+        $sdf_annotate(`SDF_FILE, dut);
+    end
+`endif
+
+    qspi_mem_model #(
+        .FLASH_WORDS (1024),
+        .PSRAM_BYTES (4096),
+        .INIT_FILE   ("tt/test/tt_firmware.hex"),
+        .AUX_REPLY   (8'hA5)
+    ) u_ext (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .boot_qspi_i   (boot_qspi),
+        .uio_out_i     (uio_out),
+        .uio_oe_i      (uio_oe),
+        .uio_in_o      (uio_in),
+        .dac_pdm_i     (1'b0),
+        .v_analog_in_i (10'd0),
+        .comp_out_o    (unused_comp),
+        .uart_tx_i     (1'b1),
+        .uart_div_i    (16'd8)
+    );
+
+    initial begin
+        clk = 1'b0;
+        forever #CLK_HALF_PERIOD clk = ~clk;
+    end
+
+    integer total_errors;
+
+    task run_boot_phase;
+        input        use_qspi;
+        input integer max_cycles;
+        integer cyc;
+        integer sleep_cycles;
+        integer arm_wait_cnt;
+        integer phase_errors;
+        reg     saw_adc_sleep;
+        reg     saw_ext_sleep;
+        reg     saw_tmr_sleep;
+        reg     adc_fired;
+        reg     ext_fired;
+        reg     tmr_fired;
+        reg     prev_sleep;
+        reg [31:0] prev_stage;
+        reg [31:0] r_result;
+        reg [31:0] r_stage;
+        reg [31:0] r_actual;
+        reg [31:0] r_expected;
+        reg [31:0] r_scaled;
+        reg        done_flag;
+        begin
+            boot_qspi     = use_qspi;
+            rst_n         = 1'b0;
+            ena           = 1'b1;
+            irq_adc_in    = 1'b0;
+            irq_ext_in    = 1'b0;
+            irq_timer_in  = 1'b0;
+            gpio_in       = GPIO_IN_STIM;
+            cyc           = 0;
+            sleep_cycles  = 0;
+            arm_wait_cnt  = 0;
+            phase_errors  = 0;
+            saw_adc_sleep = 1'b0;
+            saw_ext_sleep = 1'b0;
+            saw_tmr_sleep = 1'b0;
+            adc_fired     = 1'b0;
+            ext_fired     = 1'b0;
+            tmr_fired     = 1'b0;
+            prev_sleep    = 1'b0;
+            prev_stage    = 32'hFFFF_FFFF;
+            done_flag     = 1'b0;
+
+            u_ext.clear_psram();
+            u_ext.reset_checks();
+
+            $display("------------------------------------------------------------");
+            if (use_qspi) begin
+                $display("[TB] Starting Phase 1: QSPI Flash/PSRAM Pmod Mode (ui_in[0]=1)");
+            end else begin
+                $display("[TB] Starting Phase 2: Single-SPI RP2040 Fallback Mode (ui_in[0]=0)");
+            end
+
+            repeat (10) @(posedge clk);
+            #1;
+            if (uio_oe !== 8'h00) begin
+                $display("[TB] ERROR: uio_oe must be 8'h00 during reset, got 0x%02h", uio_oe);
+                phase_errors = phase_errors + 1;
+            end
+            @(negedge clk);
+            rst_n = 1'b1;
+
+            while (cyc < max_cycles && !done_flag) begin
+                @(posedge clk);
+                #1;
+                cyc = cyc + 1;
+
+                if (sleep_o === 1'b1) begin
+                    sleep_cycles = sleep_cycles + 1;
+                    if (!prev_sleep) begin
+                        $display("[TB] Cycle %0d: sleep_o ASSERTED (gpio_out=0x%02h)", cyc, gpio_out_o);
+                    end
+                end else if (prev_sleep) begin
+                    $display("[TB] Cycle %0d: sleep_o DEASSERTED (total sleep=%0d cycles)", cyc, sleep_cycles);
+                end
+                prev_sleep = (sleep_o === 1'b1);
+
+                // External IRQ stimulus & handshake driven strictly on pins:
+                // 1. ADC IRQ (ui_in[1]) after 30 quiet WFI sleep cycles
+                if (!adc_fired && gpio_out_o === GPIO_ARM_ADC && sleep_o === 1'b1) begin
+                    saw_adc_sleep = 1'b1;
+                    arm_wait_cnt  = arm_wait_cnt + 1;
+                    if (arm_wait_cnt == 30) begin
+                        irq_adc_in   = 1'b1;
+                        adc_fired    = 1'b1;
+                        arm_wait_cnt = 0;
+                        $display("[TB] Cycle %0d: Driving irq_adc_in=1 after 30 quiet sleep cycles", cyc);
+                    end
+                end else if (irq_adc_in && gpio_out_o === GPIO_SCALED) begin
+                    irq_adc_in = 1'b0;
+                end
+
+                // 2. EXT IRQ (ui_in[2]) after 15 quiet WFI sleep cycles
+                if (!ext_fired && gpio_out_o === GPIO_ARM_EXT && sleep_o === 1'b1) begin
+                    saw_ext_sleep = 1'b1;
+                    arm_wait_cnt  = arm_wait_cnt + 1;
+                    if (arm_wait_cnt == 15) begin
+                        irq_ext_in   = 1'b1;
+                        ext_fired    = 1'b1;
+                        arm_wait_cnt = 0;
+                        $display("[TB] Cycle %0d: Driving irq_ext_in=1 after 15 quiet sleep cycles", cyc);
+                    end
+                end else if (irq_ext_in && gpio_out_o === GPIO_ACK_EXT) begin
+                    irq_ext_in = 1'b0;
+                end
+
+                // 3. TIMER IRQ (ui_in[3]) after 15 quiet WFI sleep cycles
+                if (!tmr_fired && gpio_out_o === GPIO_ARM_TMR && sleep_o === 1'b1) begin
+                    saw_tmr_sleep = 1'b1;
+                    arm_wait_cnt  = arm_wait_cnt + 1;
+                    if (arm_wait_cnt == 15) begin
+                        irq_timer_in = 1'b1;
+                        tmr_fired    = 1'b1;
+                        arm_wait_cnt = 0;
+                        $display("[TB] Cycle %0d: Driving irq_timer_in=1 after 15 quiet sleep cycles", cyc);
+                    end
+                end else if (irq_timer_in && gpio_out_o === GPIO_ACK_TMR) begin
+                    irq_timer_in = 1'b0;
+                end
+
+                r_result   = u_ext.read_psram_word(12'h000);
+                r_stage    = u_ext.read_psram_word(12'h004);
+                r_actual   = u_ext.read_psram_word(12'h008);
+                r_expected = u_ext.read_psram_word(12'h00C);
+
+                if (r_stage !== prev_stage && (^r_stage !== 1'bx)) begin
+                    $display("[TB] Cycle %0d: Entered Stage %0d", cyc, r_stage);
+                    prev_stage = r_stage;
+                end
+
+                if (r_result[31:16] === 16'hDEAD) begin
+                    $display("[TB] ERROR: Firmware FAIL at cycle %0d (Stage %0d)", cyc, r_stage);
+                    $display("       Fail Code = 0x%08h (check ID %0d)", r_result, r_result[15:0]);
+                    $display("       Actual    = 0x%08h", r_actual);
+                    $display("       Expected  = 0x%08h", r_expected);
+                    phase_errors = phase_errors + 1;
+                    done_flag    = 1'b1;
+                end else if (r_result === PASS_SIGNATURE) begin
+                    r_scaled = u_ext.read_psram_word(12'h028);
+
+                    if (!saw_adc_sleep || !saw_ext_sleep || !saw_tmr_sleep) begin
+                        $display("[TB] ERROR: Missing WFI sleep observation (adc=%b ext=%b tmr=%b)",
+                                 saw_adc_sleep, saw_ext_sleep, saw_tmr_sleep);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (sleep_cycles < 60) begin
+                        $display("[TB] ERROR: Too few total WFI sleep cycles (%0d < 60)", sleep_cycles);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (sleep_o !== 1'b0) begin
+                        $display("[TB] ERROR: sleep_o still asserted after completion!");
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (gpio_out_o !== GPIO_SCALED) begin
+                        $display("[TB] ERROR: gpio_out_o mismatch: got 0x%02h, expected 0x%02h", gpio_out_o, GPIO_SCALED);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (use_qspi && !u_ext.psram_init_done) begin
+                        $display("[TB] ERROR: APS6404L PSRAM 0x66/0x99 init sequence was not observed!");
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (use_qspi && (u_ext.flash_mode_errors != 0)) begin
+                        $display("[TB] ERROR: QSPI Flash 0xEB mode byte errors: %0d", u_ext.flash_mode_errors);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (u_ext.bus_contention_errors != 0) begin
+                        $display("[TB] ERROR: QSPI/SPI bus contention errors: %0d", u_ext.bus_contention_errors);
+                        phase_errors = phase_errors + 1;
+                    end
+
+                    if (phase_errors == 0) begin
+                        $display("[TB] PHASE PASSED in %0d cycles!", cyc);
+                        $display("       WFI Sleep   : %0d total cycles across ADC/EXT/TIMER wakes", sleep_cycles);
+                        $display("       ISR Scaled  : %0d (0x%02h) verified on uo_out[6:0]=0x%02h", r_scaled, r_scaled[6:0], gpio_out_o);
+                        $display("       Silicon Chk : rst uio_oe=0x00, PSRAM init=%b, mode_err=%0d, contention=%0d",
+                                 u_ext.psram_init_done, u_ext.flash_mode_errors, u_ext.bus_contention_errors);
+                        $display("       PASS Marker : 0x%08h", r_result);
+                    end
+                    done_flag = 1'b1;
+                end
+            end
+
+            if (!done_flag) begin
+                $display("[TB] ERROR: Phase TIMEOUT after %0d cycles! Last Stage=%0d Result=0x%08h gpio_out=0x%02h sleep=%b",
+                         max_cycles, prev_stage, u_ext.read_psram_word(12'h000), gpio_out_o, sleep_o);
+                phase_errors = phase_errors + 1;
+            end
+
+            total_errors = total_errors + phase_errors;
+        end
+    endtask
+
+    initial begin
+        total_errors = 0;
+
+        // Phase 1: QSPI Flash + PSRAM Pmod mode
+        run_boot_phase(1'b1, MAX_CYCLES_QSPI);
+
+        // Phase 2: Single-SPI RP2040 / 23LC512 fallback mode
+        run_boot_phase(1'b0, MAX_CYCLES_SSPI);
+
+        $display("============================================================");
+        if (total_errors == 0) begin
+            $display("  tt_um_nusantara_core (Lean RV32EM+QSPI): ALL PHASES PASSED!");
+            $display("TESTBENCH_PASS");
+        end else begin
+            $display("  tt_um_nusantara_core (Lean RV32EM+QSPI): FAILED (%0d errors)", total_errors);
+            $display("TESTBENCH_FAIL");
+        end
+        $display("============================================================");
+        $finish;
+    end
+
+endmodule
