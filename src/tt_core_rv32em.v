@@ -558,9 +558,24 @@ module tt_core_rv32em #(
                                                  csr_new_32[31:2];
     end
 
-    // Datapath registers (no reset gates needed; always loaded before use)
+    // Datapath registers (synchronous reset prevents post-synthesis X-propagation in GLS)
     always @(posedge clk) begin
-        case (state)
+        if (!rst_n) begin
+            op_a       <= 32'd0;
+            instr      <= 32'd0;
+            acc_lo     <= 32'd0;
+            bidx       <= 2'd0;
+            carry_q    <= 1'b0;
+            eq_q       <= 1'b0;
+            b_zero_q   <= 1'b0;
+            b_all1_q   <= 1'b0;
+            a_min_q    <= 1'b0;
+            div_phase  <= 1'b0;
+            cnt        <= 6'd0;
+            mdu_neg_q  <= 1'b0;
+            mdu_neg_r  <= 1'b0;
+            mdu_a_sign <= 1'b0;
+        end else case (state)
             ST_START: begin
                 if (!irq_take) begin
                     op_a <= pc_full;
