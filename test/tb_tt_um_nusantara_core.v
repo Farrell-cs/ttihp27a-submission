@@ -6,16 +6,18 @@
 module tb_tt_um_nusantara_core;
 
     localparam CLK_HALF_PERIOD = 10;     // 20 ns = 50 MHz
-    localparam MAX_CYCLES_QSPI = 100000;
-    localparam MAX_CYCLES_SSPI = 250000;
+    localparam MAX_CYCLES_QSPI = 120000;
+    localparam MAX_CYCLES_SSPI = 300000;
 
     localparam [3:0]  GPIO_IN_STIM   = 4'hA;   // 10 decimal on ui_in[7:4]
     localparam [6:0]  GPIO_SCALED    = 7'h2D;  // (10 * 9) / 2 = 45
     localparam [6:0]  GPIO_ARM_ADC   = 7'h01;
     localparam [6:0]  GPIO_ARM_EXT   = 7'h02;
     localparam [6:0]  GPIO_ARM_TMR   = 7'h03;
+    localparam [6:0]  GPIO_ARM_WFI0  = 7'h04;
     localparam [6:0]  GPIO_ACK_EXT   = 7'h52;
     localparam [6:0]  GPIO_ACK_TMR   = 7'h53;
+    localparam [6:0]  GPIO_ACK_WFI0  = 7'h54;
     localparam [31:0] PASS_SIGNATURE = 32'hCAFE_BABE;
 
     reg        clk;
@@ -90,9 +92,11 @@ module tb_tt_um_nusantara_core;
         integer sleep_cycles;
         integer arm_wait_cnt;
         integer phase_errors;
+        reg     saw_wfi0_sleep;
         reg     saw_adc_sleep;
         reg     saw_ext_sleep;
         reg     saw_tmr_sleep;
+        reg     wfi0_fired;
         reg     adc_fired;
         reg     ext_fired;
         reg     tmr_fired;
@@ -105,26 +109,28 @@ module tb_tt_um_nusantara_core;
         reg [31:0] r_scaled;
         reg        done_flag;
         begin
-            boot_qspi     = use_qspi;
-            rst_n         = 1'b0;
-            ena           = 1'b1;
-            irq_adc_in    = 1'b0;
-            irq_ext_in    = 1'b0;
-            irq_timer_in  = 1'b0;
-            gpio_in       = GPIO_IN_STIM;
-            cyc           = 0;
-            sleep_cycles  = 0;
-            arm_wait_cnt  = 0;
-            phase_errors  = 0;
-            saw_adc_sleep = 1'b0;
-            saw_ext_sleep = 1'b0;
-            saw_tmr_sleep = 1'b0;
-            adc_fired     = 1'b0;
-            ext_fired     = 1'b0;
-            tmr_fired     = 1'b0;
-            prev_sleep    = 1'b0;
-            prev_stage    = 32'hFFFF_FFFF;
-            done_flag     = 1'b0;
+            boot_qspi      = use_qspi;
+            rst_n          = 1'b0;
+            ena            = 1'b0;
+            irq_adc_in     = 1'b0;
+            irq_ext_in     = 1'b0;
+            irq_timer_in   = 1'b0;
+            gpio_in        = GPIO_IN_STIM;
+            cyc            = 0;
+            sleep_cycles   = 0;
+            arm_wait_cnt   = 0;
+            phase_errors   = 0;
+            saw_wfi0_sleep = 1'b0;
+            saw_adc_sleep  = 1'b0;
+            saw_ext_sleep  = 1'b0;
+            saw_tmr_sleep  = 1'b0;
+            wfi0_fired     = 1'b0;
+            adc_fired      = 1'b0;
+            ext_fired      = 1'b0;
+            tmr_fired      = 1'b0;
+            prev_sleep     = 1'b0;
+            prev_stage     = 32'hFFFF_FFFF;
+            done_flag      = 1'b0;
 
             u_ext.clear_psram();
             u_ext.reset_checks();
@@ -144,11 +150,28 @@ module tb_tt_um_nusantara_core;
             end
             @(negedge clk);
             rst_n = 1'b1;
+            repeat (5) @(posedge clk);
+            #1;
+            if (uio_oe !== 8'h00) begin
+                $display("[TB] ERROR: uio_oe must stay 8'h00 while ena=0, got 0x%02h", uio_oe);
+                phase_errors = phase_errors + 1;
+            end
+            @(negedge clk);
+            ena = 1'b1;
 
             while (cyc < max_cycles && !done_flag) begin
                 @(posedge clk);
                 #1;
                 cyc = cyc + 1;
+
+                if (cyc >= 3) begin
+                    if (^uo_out === 1'bx || ^uio_oe === 1'bx || ^((uio_out & uio_oe) | (~uio_oe)) === 1'bx) begin
+                        $display("[TB] ERROR: X/Z on outputs at cycle %0d (uo_out=%b uio_oe=%b uio_out=%b)",
+                                 cyc, uo_out, uio_oe, uio_out);
+                        phase_errors = phase_errors + 1;
+                        done_flag    = 1'b1;
+                    end
+                end
 
                 if (sleep_o === 1'b1) begin
                     sleep_cycles = sleep_cycles + 1;
@@ -161,6 +184,18 @@ module tb_tt_um_nusantara_core;
                 prev_sleep = (sleep_o === 1'b1);
 
                 // External IRQ stimulus & handshake driven strictly on pins:
+                // 0. WFI with mstatus.MIE == 0 (wake without trapping on TIMER IRQ)
+                if (!wfi0_fired && gpio_out_o === GPIO_ARM_WFI0 && sleep_o === 1'b1) begin
+                    saw_wfi0_sleep = 1'b1;
+                    arm_wait_cnt   = arm_wait_cnt + 1;
+                    if (arm_wait_cnt == 10) begin
+                        irq_timer_in = 1'b1;
+                        wfi0_fired   = 1'b1;
+                        arm_wait_cnt = 0;
+                    end
+                end else if (wfi0_fired && !tmr_fired && irq_timer_in && gpio_out_o === GPIO_ACK_WFI0) begin
+                    irq_timer_in = 1'b0;
+                end
                 // 1. ADC IRQ (ui_in[1]) after 30 quiet WFI sleep cycles
                 if (!adc_fired && gpio_out_o === GPIO_ARM_ADC && sleep_o === 1'b1) begin
                     saw_adc_sleep = 1'b1;
@@ -199,7 +234,7 @@ module tb_tt_um_nusantara_core;
                         arm_wait_cnt = 0;
                         $display("[TB] Cycle %0d: Driving irq_timer_in=1 after 15 quiet sleep cycles", cyc);
                     end
-                end else if (irq_timer_in && gpio_out_o === GPIO_ACK_TMR) begin
+                end else if (tmr_fired && irq_timer_in && gpio_out_o === GPIO_ACK_TMR) begin
                     irq_timer_in = 1'b0;
                 end
 
@@ -223,13 +258,13 @@ module tb_tt_um_nusantara_core;
                 end else if (r_result === PASS_SIGNATURE) begin
                     r_scaled = u_ext.read_psram_word(12'h028);
 
-                    if (!saw_adc_sleep || !saw_ext_sleep || !saw_tmr_sleep) begin
-                        $display("[TB] ERROR: Missing WFI sleep observation (adc=%b ext=%b tmr=%b)",
-                                 saw_adc_sleep, saw_ext_sleep, saw_tmr_sleep);
+                    if (!saw_wfi0_sleep || !saw_adc_sleep || !saw_ext_sleep || !saw_tmr_sleep) begin
+                        $display("[TB] ERROR: Missing WFI sleep observation (wfi0=%b adc=%b ext=%b tmr=%b)",
+                                 saw_wfi0_sleep, saw_adc_sleep, saw_ext_sleep, saw_tmr_sleep);
                         phase_errors = phase_errors + 1;
                     end
-                    if (sleep_cycles < 60) begin
-                        $display("[TB] ERROR: Too few total WFI sleep cycles (%0d < 60)", sleep_cycles);
+                    if (sleep_cycles < 70) begin
+                        $display("[TB] ERROR: Too few total WFI sleep cycles (%0d < 70)", sleep_cycles);
                         phase_errors = phase_errors + 1;
                     end
                     if (sleep_o !== 1'b0) begin
@@ -246,6 +281,22 @@ module tb_tt_um_nusantara_core;
                     end
                     if (use_qspi && (u_ext.flash_mode_errors != 0)) begin
                         $display("[TB] ERROR: QSPI Flash 0xEB mode byte errors: %0d", u_ext.flash_mode_errors);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (use_qspi && (u_ext.dummy_hiz_errors != 0)) begin
+                        $display("[TB] ERROR: QSPI dummy Hi-Z errors: %0d", u_ext.dummy_hiz_errors);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (use_qspi && (u_ext.cs_both_low_errors != 0)) begin
+                        $display("[TB] ERROR: CS0_N/CS1_N simultaneous low errors: %0d", u_ext.cs_both_low_errors);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (use_qspi && (u_ext.tcph_errors != 0)) begin
+                        $display("[TB] ERROR: APS6404L tCPH violations: %0d", u_ext.tcph_errors);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (use_qspi && (u_ext.tcem_errors != 0)) begin
+                        $display("[TB] ERROR: APS6404L tCEM violations: %0d", u_ext.tcem_errors);
                         phase_errors = phase_errors + 1;
                     end
                     if (u_ext.bus_contention_errors != 0) begin

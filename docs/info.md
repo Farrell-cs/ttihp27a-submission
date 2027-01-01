@@ -2,9 +2,9 @@
 
 `tt_um_nusantara_core` is an RV32EM + Zicsr CPU core designed for Tiny Tapeout (3x2 tiles) with an external QSPI Flash/PSRAM Pmod controller, Single-SPI fallback mode, 2-FF synchronized external interrupts, WFI low-noise sleep output, and a single-register MMIO GPIO block at `0x4000_0000`.
 
-- **Reset & Pin Safety**: `rst_n` passes through a 2-FF async-assert, synchronous-release reset synchronizer (`rst_n_sync`). While in reset, `uio_oe` is forced to `8'h00` so an external RP2040 or programmer can access the QSPI Pmod without bus contention.
+- **Reset & Pin Safety**: `rst_n` passes through a 2-FF async-assert, synchronous-release reset synchronizer (`rst_n_sync`) gated by `ena` and driving hardware `RESET_B` on all registers. While in reset or deselected (`ena = 0`), `uio_oe` is forced to `8'h00` so an external RP2040 or programmer can access the QSPI Pmod without bus contention.
 - **QSPI Bring-Up (`ui_in[0] = 1`)**: After reset release, the controller waits `8000` cycles (160 µs at 50 MHz) and sends the `APS6404L` PSRAM power-on reset sequence (`0x66` RSTEN, `0x99` RST) on `CS1_N` (`uio[6]`). Flash `0xEB` reads on `CS0_N` (`uio[0]`) explicitly drive `M7:M0 = 0xFF` for 2 clocks before 4 Hi-Z dummy clocks to prevent Continuous Read Mode lockup on `W25Q128JV` Flash (ensure non-volatile `QE = 1` is programmed on blank Flash parts). Data is sampled on the falling edge of `SCK` (`clk/2`, 40 ns round-trip window), `CS_N` holds low for 1 full `clk` cycle after `SCK` falls before deasserting, and `SD[3:0]` stay Hi-Z during idle and `CS_N` turnaround. Note: to stay within the `APS6404L` `tCEM` refresh limit (8 µs typ / 4 µs > 85 °C), clock the chip at **>= 8 MHz** (>= 15 MHz above 85 °C) when using PSRAM.
-- **Single-SPI Fallback (`ui_in[0] = 0`)**: Uses standard 24-bit-addressed `0x03` read / `0x02` write on `CS0_N` for RP2040 emulation or a 24-bit SPI SRAM such as `23LC1024`.
+- **Single-SPI Fallback (`ui_in[0] = 0`)**: Uses standard 24-bit-addressed `0x03` read / `0x02` write on `CS0_N` with a 64 KB Flash (`0x00_0000`) / 64 KB RAM (`0x01_0000`) split (`addr[29]` mapped to bit 16) so both an RP2040 emulator and a physical 128 KB `23LC1024` SRAM operate without address aliasing.
 
 ## How to test
 

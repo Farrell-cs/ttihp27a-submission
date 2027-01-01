@@ -39,6 +39,8 @@ OFF_EXT_MCAUSE   = 0x30
 OFF_TMR_DONE     = 0x34
 OFF_TMR_MCAUSE   = 0x38
 OFF_SCRATCH      = 0x40
+OFF_EXC_PTR      = 0x70
+OFF_EXC_LOG      = 0x80
 
 # CSR addresses
 CSR_MSTATUS  = 0x300
@@ -56,8 +58,10 @@ GPIO_SCALED    = (GPIO_IN_STIM * 9) // 2  # 45 = 7'h2D
 GPIO_ARM_ADC   = 0x01
 GPIO_ARM_EXT   = 0x02
 GPIO_ARM_TMR   = 0x03
+GPIO_ARM_WFI0  = 0x04
 GPIO_ACK_EXT   = 0x52
 GPIO_ACK_TMR   = 0x53
+GPIO_ACK_WFI0  = 0x54
 PASS_SIGNATURE = 0xCAFE_BABE
 
 
@@ -305,8 +309,21 @@ class RV32EAssembler:
         self._emit(lambda pc: self._enc_r(0x33, rd, 7, rs1, rs2, 0x01), f"remu x{rd}, x{rs1}, x{rs2}")
 
     # System / Fence / Zicsr
+    def raw(self, word, text="raw"):
+        w = u32(word)
+        self._emit(lambda pc, val=w: val, text)
+
     def fence(self):
         self._emit(lambda pc: 0x0FF0_000F, "fence")
+
+    def fence_i(self):
+        self._emit(lambda pc: 0x0000_100F, "fence.i")
+
+    def ecall(self):
+        self._emit(lambda pc: 0x0000_0073, "ecall")
+
+    def ebreak(self):
+        self._emit(lambda pc: 0x0010_0073, "ebreak")
 
     def mret(self):
         self._emit(lambda pc: 0x3020_0073, "mret")
@@ -481,6 +498,13 @@ def build_tt_firmware():
     check_eq(9, 0x0800_0001)
     asm.srai(9, 8, 4)
     check_eq(9, 0xF800_0001)
+    # Boundary shift amounts: shamt=0 and shamt=31
+    asm.slli(9, 8, 0)
+    check_eq(9, 0x8000_0012)
+    asm.srai(9, 8, 31)
+    check_eq(9, 0xFFFF_FFFF)
+    asm.srli(9, 8, 31)
+    check_eq(9, 0x0000_0001)
 
     asm.li(4, 0x8000_0005)
     asm.addi(5, 0, 3)
@@ -559,6 +583,7 @@ def build_tt_firmware():
     check_eq(5, jalr_pc + 4)
 
     asm.fence()
+    asm.fence_i()
     asm.j("stage2_done")
 
     asm.label("sub_add_23")
@@ -638,6 +663,12 @@ def build_tt_firmware():
     asm.mulh(4, 2, 3)
     check_eq(4, 0xFFFF_FFFF)
 
+    # Signed MULH with zero operand (must not carry negation error)
+    asm.addi(2, 0, -1)
+    asm.addi(3, 0, 0)
+    asm.mulh(4, 2, 3)
+    check_eq(4, 0)
+
     asm.addi(2, 0, -1)
     asm.li(3, 0xFFFF_FFFF)
     asm.mulhsu(4, 2, 3)
@@ -665,6 +696,9 @@ def build_tt_firmware():
     asm.addi(3, 0, -1)
     asm.div(4, 2, 3)
     check_eq(4, 0x8000_0000)
+
+    asm.div(4, 2, 2)
+    check_eq(4, 1)
 
     asm.li(2, 0xFFFF_FFFF)
     asm.addi(3, 0, 2)
@@ -717,6 +751,11 @@ def build_tt_firmware():
     check_eq(4, 0x0000_0015)
     asm.csrrci(4, CSR_MSCRATCH, 0x05)
     check_eq(4, 0x0000_001F)
+    # Verify uimm=0 does not modify CSR
+    asm.csrrsi(4, CSR_MSCRATCH, 0)
+    check_eq(4, 0x0000_001A)
+    asm.csrrci(4, CSR_MSCRATCH, 0)
+    check_eq(4, 0x0000_001A)
     asm.csrrs(4, CSR_MSCRATCH, 0)
     check_eq(4, 0x0000_001A)
 
@@ -741,6 +780,23 @@ def build_tt_firmware():
     asm.csrrw(0, CSR_MTVEC, 2)
     asm.csrrs(3, CSR_MTVEC, 0)
     check_reg_eq(3, 2)
+
+    # Synchronous exception checks (logged by trap_handler into OFF_EXC_LOG)
+    asm.addi(2, 0, OFF_EXC_LOG)
+    asm.sw(2, R_RAM, OFF_EXC_PTR)
+    asm.ecall()                                               # cause 11
+    asm.ebreak()                                              # cause 3
+    asm.raw((1 << 20) | (16 << 7) | 0x13, "illegal rd=x16")   # cause 2
+    asm.raw((0x3FF << 20) | (2 << 12) | (1 << 7) | 0x73, "illegal csr 0x3FF")  # cause 2
+    asm.lw(3, R_RAM, OFF_SCRATCH + 2)                         # cause 4 (load misalign)
+    asm.sw(2, R_RAM, OFF_SCRATCH + 2)                         # cause 6 (store misalign)
+    asm.li(5, 0x0000_0555)
+    asm.addi(6, 0, 2)
+    asm.jalr(5, 6, 0)                                         # cause 0 (instr misalign; rd preserved)
+    check_eq(5, 0x0000_0555)
+    for exc_idx, exc_exp in enumerate((11, 3, 2, 2, 4, 6, 0)):
+        asm.lw(3, R_RAM, OFF_EXC_LOG + exc_idx * 4)
+        check_eq(3, exc_exp)
 
     # =========================================================================
     # STAGE 6: Lean MMIO GPIO (`0x4000_0000`) Input/Output & Readback Check
@@ -775,9 +831,26 @@ def build_tt_firmware():
     asm.sw(0, R_RAM, OFF_TMR_DONE)
     asm.sw(0, R_RAM, OFF_TMR_MCAUSE)
 
-    # Enable MADCIE (bit 16), MEIE (bit 11), MTIE (bit 7) in mie + MIE (bit 3) in mstatus
+    # Enable MADCIE (bit 16), MEIE (bit 11), MTIE (bit 7) in mie (keep mstatus.MIE = 0 first)
     asm.li(2, 0x0001_0880)
     asm.csrrs(0, CSR_MIE, 2)
+
+    # 7.0 WFI with mstatus.MIE == 0 must wake on enabled IRQ without trapping
+    asm.addi(2, 0, GPIO_ARM_WFI0)
+    asm.sw(2, R_MMIO, 0)
+    asm.wfi()
+    # Verify TIMER ISR did NOT run
+    asm.lw(2, R_RAM, OFF_TMR_DONE)
+    check_eq(2, 0)
+    # Ack wake-up and wait for MIP.MTIP (bit 7) to clear before enabling MIE
+    asm.addi(2, 0, GPIO_ACK_WFI0)
+    asm.sw(2, R_MMIO, 0)
+    asm.label("wait_wfi0_clr")
+    asm.csrrs(2, CSR_MIP, 0)
+    asm.andi(2, 2, 0x80)
+    asm.bne(2, 0, "wait_wfi0_clr")
+
+    # Now enable global MIE (bit 3) in mstatus
     asm.csrrsi(0, CSR_MSTATUS, 0x8)
 
     # 7a. Arm ADC IRQ via gpio_out=0x01, enter WFI low-noise sleep
@@ -846,10 +919,13 @@ def build_tt_firmware():
     asm.j("fail_halt")
 
     # =========================================================================
-    # Trap Handler (handles ADC=0x80000010, EXT=0x8000000B, TIMER=0x80000007)
+    # Trap Handler (synchronous exceptions + ADC/EXT/TIMER IRQs)
     # =========================================================================
     asm.label("trap_handler")
     asm.csrrs(6, CSR_MCAUSE, 0)
+
+    # Synchronous exception (mcause[31] == 0): log cause, advance mepc += 4, mret
+    asm.bge(6, 0, "exc_handler")
 
     # Check ADC IRQ (0x8000_0010)
     asm.li(7, 0x8000_0010)
@@ -868,6 +944,18 @@ def build_tt_firmware():
     asm.addi(R_EXP, 7, 0)
     asm.addi(R_CODE, 0, 0x701)
     asm.j("fail_trap")
+
+    # --- Synchronous exception handler ---
+    asm.label("exc_handler")
+    asm.lw(7, R_RAM, OFF_EXC_PTR)
+    asm.add(8, R_RAM, 7)
+    asm.sw(6, 8, 0)
+    asm.addi(7, 7, 4)
+    asm.sw(7, R_RAM, OFF_EXC_PTR)
+    asm.csrrs(7, CSR_MEPC, 0)
+    asm.addi(7, 7, 4)
+    asm.csrrw(0, CSR_MEPC, 7)
+    asm.mret()
 
     # --- ADC IRQ handler ---
     asm.label("isr_adc")

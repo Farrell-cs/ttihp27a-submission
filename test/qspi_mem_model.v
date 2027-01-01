@@ -129,6 +129,12 @@ module qspi_mem_model #(
     reg        psram_init_done;
     integer    flash_mode_errors;
     integer    bus_contention_errors;
+    integer    cs_both_low_errors;
+    integer    dummy_hiz_errors;
+    integer    tcph_errors;
+    integer    tcem_errors;
+    real       t_cs1_fall;
+    real       t_cs1_rise;
 
     initial begin
         q_state               = QS_CMD;
@@ -144,6 +150,12 @@ module qspi_mem_model #(
         psram_init_done       = 1'b0;
         flash_mode_errors     = 0;
         bus_contention_errors = 0;
+        cs_both_low_errors    = 0;
+        dummy_hiz_errors      = 0;
+        tcph_errors           = 0;
+        tcem_errors           = 0;
+        t_cs1_fall            = 0.0;
+        t_cs1_rise            = 0.0;
     end
 
     task reset_checks;
@@ -152,12 +164,21 @@ module qspi_mem_model #(
             psram_init_done       = 1'b0;
             flash_mode_errors     = 0;
             bus_contention_errors = 0;
+            cs_both_low_errors    = 0;
+            dummy_hiz_errors      = 0;
+            tcph_errors           = 0;
+            tcem_errors           = 0;
+            t_cs1_fall            = 0.0;
+            t_cs1_rise            = 0.0;
         end
     endtask
 
     wire qspi_active = boot_qspi_i && (!cs0_n || !cs1_n);
 
     always @(negedge cs0_n or negedge cs1_n or posedge cs0_n or posedge cs1_n) begin
+        if (rst_n && !cs0_n && !cs1_n) begin
+            cs_both_low_errors <= cs_both_low_errors + 1;
+        end
         q_state     <= QS_CMD;
         q_cnt       <= 6'd0;
         q_cmd       <= 8'h00;
@@ -166,6 +187,24 @@ module qspi_mem_model #(
         q_drive_val <= #(T_HZ) 4'h0;
         q_hi_nibble <= 1'b1;
         q_is_psram  <= (boot_qspi_i && !cs1_n);
+    end
+
+    always @(negedge cs1_n) begin
+        if (rst_n && boot_qspi_i) begin
+            t_cs1_fall <= $realtime;
+            if ((t_cs1_rise > 0.0) && (($realtime - t_cs1_rise) < 18.0)) begin
+                tcph_errors <= tcph_errors + 1;
+            end
+        end
+    end
+
+    always @(posedge cs1_n) begin
+        if (rst_n && boot_qspi_i && (t_cs1_fall > 0.0)) begin
+            t_cs1_rise <= $realtime;
+            if (($realtime - t_cs1_fall) > 4000.0) begin
+                tcem_errors <= tcem_errors + 1;
+            end
+        end
     end
 
     always @(posedge sck) begin
@@ -213,11 +252,16 @@ module qspi_mem_model #(
                 end
 
                 QS_DUMMY: begin
-                    // Enforce W25Q128JV 0xEB mode byte M7:M0 = 0xFF driven on clocks 0-1
+                    // Enforce W25Q128JV 0xEB mode byte M7:M0 = 0xFF driven on clocks 0-1,
+                    // and strict Hi-Z on Flash dummy clocks 2-5 and all 6 PSRAM wait clocks.
                     if (!q_is_psram && (q_cnt < 6'd2)) begin
                         if (({uio_oe_i[5], uio_oe_i[4], uio_oe_i[2], uio_oe_i[1]} !== 4'b1111) ||
                             (quad_from_dut !== 4'hF)) begin
                             flash_mode_errors <= flash_mode_errors + 1;
+                        end
+                    end else begin
+                        if ({uio_oe_i[5], uio_oe_i[4], uio_oe_i[2], uio_oe_i[1]} !== 4'b0000) begin
+                            dummy_hiz_errors <= dummy_hiz_errors + 1;
                         end
                     end
                     if (q_cnt == 6'd5) begin
@@ -314,8 +358,8 @@ module qspi_mem_model #(
         s_cmd      <= 8'h00;
         s_addr     <= 24'h0;
         s_shift    <= 8'h00;
-        s_drive_en <= 1'b0;
-        s_miso_val <= 1'b0;
+        s_drive_en <= #(T_HZ) 1'b0;
+        s_miso_val <= #(T_HZ) 1'b0;
     end
 
     always @(posedge sck) begin
@@ -379,11 +423,11 @@ module qspi_mem_model #(
 
     always @(negedge sck) begin
         if (sspi_active && s_state == SS_READ) begin
-            s_drive_en <= 1'b1;
-            s_miso_val <= s_shift[7];
+            s_drive_en <= #(T_OUT) 1'b1;
+            s_miso_val <= #(T_OUT) s_shift[7];
         end else begin
-            s_drive_en <= 1'b0;
-            s_miso_val <= 1'b0;
+            s_drive_en <= #(T_HZ) 1'b0;
+            s_miso_val <= #(T_HZ) 1'b0;
         end
     end
 

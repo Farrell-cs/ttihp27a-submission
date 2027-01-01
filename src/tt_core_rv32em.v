@@ -48,6 +48,7 @@ module tt_core_rv32em #(
     reg        mdu_neg_q;
     reg        mdu_neg_r;
     reg        mdu_a_sign;
+    reg        rf_sel_rs1;
 
     // Machine CSRs
     reg        mstatus_mie;
@@ -97,7 +98,7 @@ module tt_core_rv32em #(
     end
 
     // Single-read-port RV32E register file (x0 hardwired 0, x1..x15 = 480 FFs)
-    wire [3:0]  rf_raddr = (state == ST_DEC1) ? rs1 : rs2;
+    wire [3:0]  rf_raddr = rf_sel_rs1 ? rs1 : rs2;
     wire [31:0] rf_rdata;
     wire        rf_we    = (state == ST_WB) && (rd != 4'd0);
 
@@ -544,22 +545,31 @@ module tt_core_rv32em #(
         end
     end
 
-    // Wide CSR write enables (shared rst_n for compact edfxtp inference)
+    // Wide CSR write enables (async-assert / sync-release via rst_n_sync)
     wire exec_csr_wr = (state == ST_EXEC) && is_csr_op && csr_do_write && (bidx == 2'd3);
-    wire mtvec_we    = !rst_n || (exec_csr_wr && (csr_addr == `TT_CSR_MTVEC));
-    wire mscratch_we = !rst_n || (exec_csr_wr && (csr_addr == `TT_CSR_MSCRATCH));
-    wire mepc_we     = !rst_n || take_trap || (exec_csr_wr && (csr_addr == `TT_CSR_MEPC));
 
-    always @(posedge clk) begin
-        if (mtvec_we)    mtvec_hi <= rst_n ? csr_new_32[31:2] : 30'd0;
-        if (mscratch_we) mscratch <= rst_n ? csr_new_32       : 32'd0;
-        if (mepc_we)     mepc_hi  <= !rst_n    ? 30'd0 :
-                                     take_trap ? pc    :
-                                                 csr_new_32[31:2];
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mtvec_hi <= 30'd0;
+            mscratch <= 32'd0;
+            mepc_hi  <= 30'd0;
+        end else begin
+            if (exec_csr_wr && (csr_addr == `TT_CSR_MTVEC)) begin
+                mtvec_hi <= csr_new_32[31:2];
+            end
+            if (exec_csr_wr && (csr_addr == `TT_CSR_MSCRATCH)) begin
+                mscratch <= csr_new_32;
+            end
+            if (take_trap) begin
+                mepc_hi <= pc;
+            end else if (exec_csr_wr && (csr_addr == `TT_CSR_MEPC)) begin
+                mepc_hi <= csr_new_32[31:2];
+            end
+        end
     end
 
-    // Datapath registers (synchronous reset prevents post-synthesis X-propagation in GLS)
-    always @(posedge clk) begin
+    // Datapath registers (async-assert / sync-release via rst_n_sync maps directly to dfrbpq_1 RESET_B)
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             op_a       <= 32'd0;
             instr      <= 32'd0;
@@ -748,8 +758,8 @@ module tt_core_rv32em #(
     // then catch up by +4 cycles on bidx==3 for read-only accesses.
     wire csr_mcycle_active = (state == ST_EXEC) && is_csr_op && (csr_addr == `TT_CSR_MCYCLE);
 
-    // Architectural control FSM, PC, small CSRs, and mcycle (synchronous active-low reset)
-    always @(posedge clk) begin
+    // Architectural control FSM, PC, small CSRs, and mcycle (async-assert / sync-release reset)
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state        <= ST_START;
             pc           <= RESET_VECTOR[31:2];
@@ -758,6 +768,7 @@ module tt_core_rv32em #(
             mem_we_o     <= 1'b0;
             mem_wstrb_o  <= 4'd0;
             sleep_o      <= 1'b0;
+            rf_sel_rs1   <= 1'b0;
             mstatus_mie  <= 1'b0;
             mstatus_mpie <= 1'b0;
             mie_mtie     <= 1'b0;
@@ -767,6 +778,7 @@ module tt_core_rv32em #(
             mcause_code  <= 5'd0;
             mcycle       <= 32'd0;
         end else begin
+            rf_sel_rs1 <= 1'b0;
             if (exec_csr_wr && (csr_addr == `TT_CSR_MCYCLE)) begin
                 mcycle <= csr_new_32;
             end else if (!csr_mcycle_active) begin
@@ -797,6 +809,7 @@ module tt_core_rv32em #(
                     ST_FETCH: begin
                         if (mem_ready_i) begin
                             mem_valid_o <= 1'b0;
+                            rf_sel_rs1  <= 1'b1;
                             state       <= ST_DEC1;
                         end
                     end

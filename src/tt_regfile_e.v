@@ -9,13 +9,18 @@ module tt_regfile_e (
 );
 
     reg [31:0] regs [1:15];
-    wire [31:0] wdata_eff = rst_n ? wdata_i : 32'd0;
     integer i;
 
-    always @(posedge clk) begin
-        for (i = 1; i < 16; i = i + 1) begin
-            if (!rst_n || (we_i && (waddr_i == i[3:0]))) begin
-                regs[i] <= wdata_eff;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            for (i = 1; i < 16; i = i + 1) begin
+                regs[i] <= 32'd0;
+            end
+        end else if (we_i) begin
+            for (i = 1; i < 16; i = i + 1) begin
+                if (waddr_i == i[3:0]) begin
+                    regs[i] <= wdata_i;
+                end
             end
         end
     end

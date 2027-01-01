@@ -11,7 +11,7 @@ module tt_um_nusantara_core (
     input  wire       rst_n
 );
 
-    // 2-FF async-assert, synchronous-release reset synchronizer
+    // 2-FF async-assert, synchronous-release reset synchronizer (gated by ena)
     reg rst_n_meta;
     reg rst_n_sync;
 
@@ -20,8 +20,8 @@ module tt_um_nusantara_core (
             rst_n_meta <= 1'b0;
             rst_n_sync <= 1'b0;
         end else begin
-            rst_n_meta <= 1'b1;
-            rst_n_sync <= rst_n_meta;
+            rst_n_meta <= ena;
+            rst_n_sync <= rst_n_meta && ena;
         end
     end
 
@@ -29,7 +29,7 @@ module tt_um_nusantara_core (
     reg [7:0] ui_sync1;
     reg [7:0] ui_sync2;
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n_sync) begin
         if (!rst_n_sync) begin
             ui_sync1 <= 8'd0;
             ui_sync2 <= 8'd0;
@@ -80,7 +80,7 @@ module tt_um_nusantara_core (
     // Write [6:0] (when wstrb[0]=1): updates uo_out[6:0]
     // Read: {16'd0, cpu_sleep, gpio_out_reg[6:0], gpio_in_sync[3:0],
     //        irq_timer_sync, irq_ext_sync, irq_adc_sync, boot_qspi_sync}
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n_sync) begin
         if (!rst_n_sync) begin
             gpio_out_reg <= 7'd0;
             periph_ready <= 1'b0;
@@ -158,7 +158,7 @@ module tt_um_nusantara_core (
     );
 
     // Suppress unused signal warnings cleanly
-    wire _unused = &{1'b0, ena, mem_instr, aux_rx_data_unused, aux_done_unused, aux_busy_unused};
+    wire _unused = &{1'b0, mem_instr, aux_rx_data_unused, aux_done_unused, aux_busy_unused};
 
 endmodule
 
