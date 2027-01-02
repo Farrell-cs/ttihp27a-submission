@@ -57,8 +57,8 @@ module tb ();
         .dac_pdm_i     (1'b0),
         .v_analog_in_i (10'd0),
         .comp_out_o    (unused_comp),
-        .uart_tx_i     (1'b1),
-        .uart_div_i    (16'd8)
+        .uart_tx_i     (uo_out[4]),
+        .uart_div_i    (16'd16)
     );
 
 endmodule

@@ -4,7 +4,7 @@ project:
   title:        "NusantaraCORE RV32EM+Zicsr QSPI CPU"
   author:       "Farrell AAS Yanuar"
   discord:      "haze5228"
-  description:  "Ultra-compact RV32EM+Zicsr CPU with QSPI Flash/PSRAM Pmod + Single-SPI fallback, 2-FF synchronized analog/external/timer IRQs, WFI low-noise sleep, and MMIO GPIO."
+  description:  "Ultra-compact RV32EM+Zicsr CPU with QSPI Flash/PSRAM Pmod + Single-SPI fallback, 8N1 UART TX/RX console, 2-FF synchronized IRQs, WFI sleep, and MMIO GPIO."
   language:     "Verilog"
   clock_hz:     50000000
 
@@ -22,20 +22,20 @@ pinout:
   ui[0]: "boot_qspi (1=QSPI Flash/PSRAM, 0=Single-SPI RP2040/23LC1024)"
   ui[1]: "irq_adc_in (external analog ADC EOC / comparator IRQ, 2-FF synced)"
   ui[2]: "irq_ext_in (external trigger IRQ, 2-FF synced)"
-  ui[3]: "irq_timer_in (external timer/sync IRQ, 2-FF synced)"
-  ui[4]: "gpio_in[0] (2-FF synced)"
-  ui[5]: "gpio_in[1] (2-FF synced)"
-  ui[6]: "gpio_in[2] (2-FF synced)"
-  ui[7]: "gpio_in[3] (2-FF synced)"
+  ui[3]: "uart_rx_in (8N1 UART RX, TT demo board RP2040 bridge, 2-FF synced)"
+  ui[4]: "irq_timer_in (external timer/sync IRQ, 2-FF synced)"
+  ui[5]: "gpio_in[0] (2-FF synced)"
+  ui[6]: "gpio_in[1] (2-FF synced)"
+  ui[7]: "gpio_in[2] (2-FF synced)"
 
   # Outputs
   uo[0]: "gpio_out[0] (MMIO 0x4000_0000 bit 0)"
   uo[1]: "gpio_out[1] (MMIO 0x4000_0000 bit 1)"
   uo[2]: "gpio_out[2] (MMIO 0x4000_0000 bit 2)"
   uo[3]: "gpio_out[3] (MMIO 0x4000_0000 bit 3)"
-  uo[4]: "gpio_out[4] (MMIO 0x4000_0000 bit 4)"
-  uo[5]: "gpio_out[5] (MMIO 0x4000_0000 bit 5)"
-  uo[6]: "gpio_out[6] (MMIO 0x4000_0000 bit 6)"
+  uo[4]: "uart_tx_o (8N1 UART TX, TT demo board RP2040 bridge, idle high)"
+  uo[5]: "gpio_out[4] (MMIO 0x4000_0000 bit 4)"
+  uo[6]: "gpio_out[5] (MMIO 0x4000_0000 bit 5)"
   uo[7]: "sleep_o (WFI low-noise analog sleep indicator)"
 
   # Bidirectional pins (Tiny Tapeout QSPI Pmod)

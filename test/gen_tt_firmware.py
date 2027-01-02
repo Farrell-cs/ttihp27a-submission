@@ -53,16 +53,23 @@ CSR_MIP      = 0x344
 CSR_MCYCLE   = 0xB00
 
 # Testbench handshake constants (must match tt/test/tb_tt_um_nusantara_core.v)
-GPIO_IN_STIM   = 0xA            # 10 decimal on ui_in[7:4]
-GPIO_SCALED    = (GPIO_IN_STIM * 9) // 2  # 45 = 7'h2D
+GPIO_IN_STIM   = 0x6            # 6 decimal on ui_in[7:5]
+GPIO_SCALED    = (GPIO_IN_STIM * 9) // 2  # 27 = 6'h1B
 GPIO_ARM_ADC   = 0x01
 GPIO_ARM_EXT   = 0x02
 GPIO_ARM_TMR   = 0x03
 GPIO_ARM_WFI0  = 0x04
-GPIO_ACK_EXT   = 0x52
-GPIO_ACK_TMR   = 0x53
-GPIO_ACK_WFI0  = 0x54
+GPIO_ARM_UART  = 0x05
+GPIO_ACK_EXT   = 0x32
+GPIO_ACK_TMR   = 0x33
+GPIO_ACK_WFI0  = 0x34
 PASS_SIGNATURE = 0xCAFE_BABE
+
+# MMIO register offsets from MEM_MMIO_BASE (0x4000_0000)
+MMIO_GPIO_STATUS = 0x00
+MMIO_UART_DATA   = 0x04
+MMIO_UART_STATUS = 0x08
+MMIO_UART_DIV    = 0x0C
 
 
 def u32(val):
@@ -799,23 +806,70 @@ def build_tt_firmware():
         check_eq(3, exc_exp)
 
     # =========================================================================
-    # STAGE 6: Lean MMIO GPIO (`0x4000_0000`) Input/Output & Readback Check
-    # Read layout: {16'd0, cpu_sleep, gpio_out[6:0], gpio_in[3:0],
-    #               irq_timer_sync, irq_ext_sync, irq_adc_sync, boot_qspi_sync}
+    # STAGE 6: MMIO GPIO (`0x4000_0000`) & 8N1 UART TX/RX (`0x4000_0004..0x0C`)
+    # GPIO_STATUS read: {16'd0, sleep, gpio_out[5:4], uart_tx, gpio_out[3:0],
+    #                    gpio_in[2:0], irq_tmr, uart_rx, irq_ext, irq_adc, boot_qspi}
     # =========================================================================
     set_stage(6)
 
-    asm.addi(2, 0, 0x55)
-    asm.sw(2, R_MMIO, 0)
-    asm.lw(3, R_MMIO, 0)
-    # Check gpio_in_sync[3:0] (bits [7:4]) == GPIO_IN_STIM (0xA)
-    asm.srli(4, 3, 4)
-    asm.andi(4, 4, 0xF)
+    asm.addi(2, 0, 0x2A)
+    asm.sw(2, R_MMIO, MMIO_GPIO_STATUS)
+    asm.lw(3, R_MMIO, MMIO_GPIO_STATUS)
+    # Check gpio_in_sync[2:0] (bits [7:5]) == GPIO_IN_STIM (0x6)
+    asm.srli(4, 3, 5)
+    asm.andi(4, 4, 0x7)
     check_eq(4, GPIO_IN_STIM)
-    # Check gpio_out_reg[6:0] readback (bits [14:8]) == 0x55
+    # Check gpio_out_reg[3:0] (bits [11:8]) == 0xA, uart_tx (bit 12) == 1, gpio_out[5:4] (bits [14:13]) == 0x2
     asm.srli(4, 3, 8)
     asm.andi(4, 4, 0x7F)
-    check_eq(4, 0x55)
+    check_eq(4, 0x5A)  # {2'b10, 1'b1 (uart_tx idle), 4'b1010}
+
+    # Check default UART_DIV == 434 (115200 baud @ 50 MHz), then switch to div=16 for sim
+    asm.lw(3, R_MMIO, MMIO_UART_DIV)
+    check_eq(3, 434)
+    asm.addi(2, 0, 16)
+    asm.sw(2, R_MMIO, MMIO_UART_DIV)
+    asm.lw(3, R_MMIO, MMIO_UART_DIV)
+    check_eq(3, 16)
+
+    # Transmit banner 'N' (0x4E), 'C' (0x43) on uo_out[4]
+    def uart_putc_imm(ch_val, idx):
+        asm.label(f"utx_wait_{idx}")
+        asm.lw(4, R_MMIO, MMIO_UART_STATUS)
+        asm.andi(4, 4, 0x1)
+        asm.bne(4, 0, f"utx_wait_{idx}")
+        asm.addi(2, 0, ch_val)
+        asm.sw(2, R_MMIO, MMIO_UART_DATA)
+
+    uart_putc_imm(0x4E, 0)  # 'N'
+    uart_putc_imm(0x43, 1)  # 'C'
+
+    # Arm testbench to send 'O' (0x4F) and 'K' (0x4B) on ui_in[3] (uart_rx)
+    asm.addi(2, 0, GPIO_ARM_UART)
+    asm.sw(2, R_MMIO, MMIO_GPIO_STATUS)
+
+    # Receive 2 bytes, check values, and echo both back on uo_out[4]
+    for rx_idx, exp_ch in enumerate((0x4F, 0x4B)):
+        asm.label(f"urx_wait_{rx_idx}")
+        asm.lw(4, R_MMIO, MMIO_UART_STATUS)
+        asm.andi(4, 4, 0x2)
+        asm.beq(4, 0, f"urx_wait_{rx_idx}")
+        asm.lw(5, R_MMIO, MMIO_UART_DATA)
+        check_eq(5, exp_ch)
+        asm.label(f"uecho_wait_{rx_idx}")
+        asm.lw(4, R_MMIO, MMIO_UART_STATUS)
+        asm.andi(4, 4, 0x1)
+        asm.bne(4, 0, f"uecho_wait_{rx_idx}")
+        asm.sw(5, R_MMIO, MMIO_UART_DATA)
+
+    # Wait for final TX stop bit to complete and verify zero RX overrun
+    asm.label("utx_drain")
+    asm.lw(4, R_MMIO, MMIO_UART_STATUS)
+    asm.andi(4, 4, 0x1)
+    asm.bne(4, 0, "utx_drain")
+    asm.lw(4, R_MMIO, MMIO_UART_STATUS)
+    asm.andi(4, 4, 0x4)
+    check_eq(4, 0)
 
     # =========================================================================
     # STAGE 7: WFI Low-Noise Sleep + All 3 External Synchronized IRQs
@@ -960,11 +1014,11 @@ def build_tt_firmware():
     # --- ADC IRQ handler ---
     asm.label("isr_adc")
     asm.sw(6, R_RAM, OFF_ADC_MCAUSE)
-    # Read synchronized gpio_in (ui_in[7:4]) from MMIO bits [7:4]
+    # Read synchronized gpio_in (ui_in[7:5]) from MMIO bits [7:5]
     asm.lw(8, R_MMIO, 0)
-    asm.srli(8, 8, 4)
-    asm.andi(8, 8, 0xF)
-    # Scale via RV32M MUL + DIV: (gpio_in * 9) / 2 = 45 (7'h2D)
+    asm.srli(8, 8, 5)
+    asm.andi(8, 8, 0x7)
+    # Scale via RV32M MUL + DIV: (gpio_in * 9) / 2 = 27 (6'h1B)
     asm.addi(9, 0, 9)
     asm.mul(8, 8, 9)
     asm.addi(9, 0, 2)
@@ -1001,7 +1055,7 @@ def build_tt_firmware():
     asm.sw(8, R_MMIO, 0)
     asm.label("wait_tmr_clr")
     asm.lw(9, R_MMIO, 0)
-    asm.andi(9, 9, 0x8)
+    asm.andi(9, 9, 0x10)
     asm.bne(9, 0, "wait_tmr_clr")
     asm.addi(9, 0, 1)
     asm.sw(9, R_RAM, OFF_TMR_DONE)

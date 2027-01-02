@@ -6,18 +6,20 @@
 module tb_tt_um_nusantara_core;
 
     localparam CLK_HALF_PERIOD = 10;     // 20 ns = 50 MHz
-    localparam MAX_CYCLES_QSPI = 120000;
-    localparam MAX_CYCLES_SSPI = 300000;
+    localparam MAX_CYCLES_QSPI = 140000;
+    localparam MAX_CYCLES_SSPI = 350000;
+    localparam UART_DIV_SIM    = 16;
 
-    localparam [3:0]  GPIO_IN_STIM   = 4'hA;   // 10 decimal on ui_in[7:4]
-    localparam [6:0]  GPIO_SCALED    = 7'h2D;  // (10 * 9) / 2 = 45
-    localparam [6:0]  GPIO_ARM_ADC   = 7'h01;
-    localparam [6:0]  GPIO_ARM_EXT   = 7'h02;
-    localparam [6:0]  GPIO_ARM_TMR   = 7'h03;
-    localparam [6:0]  GPIO_ARM_WFI0  = 7'h04;
-    localparam [6:0]  GPIO_ACK_EXT   = 7'h52;
-    localparam [6:0]  GPIO_ACK_TMR   = 7'h53;
-    localparam [6:0]  GPIO_ACK_WFI0  = 7'h54;
+    localparam [2:0]  GPIO_IN_STIM   = 3'h6;   // 6 decimal on ui_in[7:5]
+    localparam [5:0]  GPIO_SCALED    = 6'h1B;  // (6 * 9) / 2 = 27
+    localparam [5:0]  GPIO_ARM_ADC   = 6'h01;
+    localparam [5:0]  GPIO_ARM_EXT   = 6'h02;
+    localparam [5:0]  GPIO_ARM_TMR   = 6'h03;
+    localparam [5:0]  GPIO_ARM_WFI0  = 6'h04;
+    localparam [5:0]  GPIO_ARM_UART  = 6'h05;
+    localparam [5:0]  GPIO_ACK_EXT   = 6'h32;
+    localparam [5:0]  GPIO_ACK_TMR   = 6'h33;
+    localparam [5:0]  GPIO_ACK_WFI0  = 6'h34;
     localparam [31:0] PASS_SIGNATURE = 32'hCAFE_BABE;
 
     reg        clk;
@@ -26,8 +28,9 @@ module tb_tt_um_nusantara_core;
     reg        boot_qspi;
     reg        irq_adc_in;
     reg        irq_ext_in;
+    reg        uart_rx_in;
     reg        irq_timer_in;
-    reg [3:0]  gpio_in;
+    reg [2:0]  gpio_in;
 
     wire [7:0] ui_in;
     wire [7:0] uo_out;
@@ -35,9 +38,10 @@ module tb_tt_um_nusantara_core;
     wire [7:0] uio_out;
     wire [7:0] uio_oe;
 
-    assign ui_in = {gpio_in, irq_timer_in, irq_ext_in, irq_adc_in, boot_qspi};
+    assign ui_in = {gpio_in, irq_timer_in, uart_rx_in, irq_ext_in, irq_adc_in, boot_qspi};
 
-    wire [6:0] gpio_out_o = uo_out[6:0];
+    wire [5:0] gpio_out_o = {uo_out[6:5], uo_out[3:0]};
+    wire       uart_tx_o  = uo_out[4];
     wire       sleep_o    = uo_out[7];
     wire       unused_comp;
 
@@ -74,8 +78,8 @@ module tb_tt_um_nusantara_core;
         .dac_pdm_i     (1'b0),
         .v_analog_in_i (10'd0),
         .comp_out_o    (unused_comp),
-        .uart_tx_i     (1'b1),
-        .uart_div_i    (16'd8)
+        .uart_tx_i     (uart_tx_o),
+        .uart_div_i    (16'd16)
     );
 
     initial begin
@@ -92,6 +96,10 @@ module tb_tt_um_nusantara_core;
         integer sleep_cycles;
         integer arm_wait_cnt;
         integer phase_errors;
+        integer uart_tx_state;
+        integer uart_bit_idx;
+        integer uart_bit_cnt;
+        reg [9:0] uart_frame;
         reg     saw_wfi0_sleep;
         reg     saw_adc_sleep;
         reg     saw_ext_sleep;
@@ -114,12 +122,17 @@ module tb_tt_um_nusantara_core;
             ena            = 1'b0;
             irq_adc_in     = 1'b0;
             irq_ext_in     = 1'b0;
+            uart_rx_in     = 1'b1;
             irq_timer_in   = 1'b0;
             gpio_in        = GPIO_IN_STIM;
             cyc            = 0;
             sleep_cycles   = 0;
             arm_wait_cnt   = 0;
             phase_errors   = 0;
+            uart_tx_state  = 0;
+            uart_bit_idx   = 0;
+            uart_bit_cnt   = 0;
+            uart_frame     = 10'h3FF;
             saw_wfi0_sleep = 1'b0;
             saw_adc_sleep  = 1'b0;
             saw_ext_sleep  = 1'b0;
@@ -134,6 +147,7 @@ module tb_tt_um_nusantara_core;
 
             u_ext.clear_psram();
             u_ext.reset_checks();
+            u_ext.reset_uart_monitor();
 
             $display("------------------------------------------------------------");
             if (use_qspi) begin
@@ -182,6 +196,49 @@ module tb_tt_um_nusantara_core;
                     $display("[TB] Cycle %0d: sleep_o DEASSERTED (total sleep=%0d cycles)", cyc, sleep_cycles);
                 end
                 prev_sleep = (sleep_o === 1'b1);
+
+                // Host 8N1 UART stimulus into ui_in[3]: send 'O' (0x4F), gap, then 'K' (0x4B)
+                if (uart_tx_state == 0 && gpio_out_o === GPIO_ARM_UART) begin
+                    uart_tx_state = 1;
+                    uart_frame    = {1'b1, 8'h4F, 1'b0}; // 'O'
+                    uart_bit_idx  = 0;
+                    uart_bit_cnt  = 0;
+                end else if (uart_tx_state == 1) begin
+                    if (uart_bit_cnt == 0) begin
+                        uart_rx_in   = uart_frame[uart_bit_idx];
+                        uart_bit_idx = uart_bit_idx + 1;
+                        uart_bit_cnt = UART_DIV_SIM - 1;
+                        if (uart_bit_idx == 10) begin
+                            uart_tx_state = 2;
+                            uart_bit_cnt  = UART_DIV_SIM * 120;
+                        end
+                    end else begin
+                        uart_bit_cnt = uart_bit_cnt - 1;
+                    end
+                end else if (uart_tx_state == 2) begin
+                    uart_rx_in = 1'b1;
+                    if (uart_bit_cnt == 0) begin
+                        uart_tx_state = 3;
+                        uart_frame    = {1'b1, 8'h4B, 1'b0}; // 'K'
+                        uart_bit_idx  = 0;
+                        uart_bit_cnt  = 0;
+                    end else begin
+                        uart_bit_cnt = uart_bit_cnt - 1;
+                    end
+                end else if (uart_tx_state == 3) begin
+                    if (uart_bit_cnt == 0) begin
+                        uart_rx_in   = uart_frame[uart_bit_idx];
+                        uart_bit_idx = uart_bit_idx + 1;
+                        uart_bit_cnt = UART_DIV_SIM - 1;
+                        if (uart_bit_idx == 10) begin
+                            uart_tx_state = 4;
+                        end
+                    end else begin
+                        uart_bit_cnt = uart_bit_cnt - 1;
+                    end
+                end else if (uart_tx_state == 4) begin
+                    uart_rx_in = 1'b1;
+                end
 
                 // External IRQ stimulus & handshake driven strictly on pins:
                 // 0. WFI with mstatus.MIE == 0 (wake without trapping on TIMER IRQ)
@@ -273,6 +330,17 @@ module tb_tt_um_nusantara_core;
                     end
                     if (gpio_out_o !== GPIO_SCALED) begin
                         $display("[TB] ERROR: gpio_out_o mismatch: got 0x%02h, expected 0x%02h", gpio_out_o, GPIO_SCALED);
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (uart_tx_o !== 1'b1) begin
+                        $display("[TB] ERROR: uart_tx_o must idle high after completion!");
+                        phase_errors = phase_errors + 1;
+                    end
+                    if (u_ext.uart_rx_count != 4 ||
+                        u_ext.uart_buf[0] !== 8'h4E || u_ext.uart_buf[1] !== 8'h43 ||
+                        u_ext.uart_buf[2] !== 8'h4F || u_ext.uart_buf[3] !== 8'h4B) begin
+                        $display("[TB] ERROR: UART TX mismatch: count=%0d bytes=%02h %02h %02h %02h (expected 4e 43 4f 4b)",
+                                 u_ext.uart_rx_count, u_ext.uart_buf[0], u_ext.uart_buf[1], u_ext.uart_buf[2], u_ext.uart_buf[3]);
                         phase_errors = phase_errors + 1;
                     end
                     if (use_qspi && !u_ext.psram_init_done) begin
